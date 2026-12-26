@@ -107,7 +107,21 @@ QPushButton:hover {{
     background-color: {COLOR_ACCENT};
     color: {COLOR_TEXT_LIGHT};
 }}
+QPushButton:disabled {{
+    background-color: #2d3033;
+    border: 1px solid #363b40;
+    color: #747b82;
+}}
 """
+
+WORKFLOW_BUTTON = """
+QPushButton { background: #32363a; color: #dce1e5; border: 1px solid #4c545c; }
+QPushButton:hover { background: #41474d; }
+QPushButton:disabled { background: #282c30; color: #747b82; border: 1px solid #363b40; }
+"""
+WORKFLOW_NEXT = BTN_ACTION
+WORKFLOW_COMMIT = BTN_ACTION.replace(COLOR_BTN_ACTION_BG, "#246a47").replace(
+    COLOR_BTN_ACTION_BORDER, "#347c57").replace(COLOR_ACCENT, "#32875c")
 
 GROUP_BOX_HEADER = f"""
 QGroupBox {{

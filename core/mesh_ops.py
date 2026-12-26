@@ -9,13 +9,10 @@ def add_conform_modifier(obj, target=None):
     
     try:
         c_mod = rt.Conformmodifier()
-        rt.addModifier(obj, c_mod)
-        
-        
         if target and rt.isValidNode(target):
-            
             c_mod.targets = [target]
-            
+        rt.addModifier(obj, c_mod)
+
         print(f"✅ Conform Modifier added to {obj.name}")
         return True
     except:

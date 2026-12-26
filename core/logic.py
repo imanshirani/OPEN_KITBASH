@@ -1,782 +1,778 @@
-import pymxs
+
+import logging
+import weakref
 import os
+import shutil
+from logging.handlers import RotatingFileHandler
+
+import pymxs
 from PySide6 import QtWidgets, QtCore
 
-from . import io_manager, mesh_ops, config_manager, constants
-
-try:
-    from ui import style, browser_item, settings_dialog, add_asset_dialog
-except ImportError:
-    import ui.style as style
-    import ui.browser_item as browser_item
-    import ui.settings_dialog as settings_dialog
-    import ui.add_asset_dialog as add_asset_dialog
+from . import config_manager, constants, io_manager, mesh_ops
+from .asset_profile import AssetProfile, normalize_tags, profile_path, read_profile, save_profile
+from .placement import start_placement
+from .surface import stop_surface_tracking, track_surface
+from ..ui import add_asset_dialog, asset_placement, settings_dialog
 
 rt = pymxs.runtime
+_save_window = None
+
+
+def discard_preview_before_save():
+    window = _save_window() if _save_window is not None else None
+    if window is not None and window.placement is not None:
+        stop_surface_tracking()
+        cancel_kitbash(window)
+        if window.placement is None:
+            window.log_message("Uncommitted placement cancelled before saving the scene.")
+
 
 def initialize_app(window):
-    
-    config = config_manager.load_config()
-    path = config.get("library_path")
-    library_structure = io_manager.get_library_structure(path)
-    
-    
-    window.selected_asset_path = None
-    window.current_selected_widget = None
-    if hasattr(window, 'preview_node'):
-        window.preview_node = None
+    global _save_window
+    _save_window = weakref.ref(window)
+    callback_id = rt.name("MABOpenKitbashSavePreview")
+    rt.callbacks.removeScripts(id=callback_id)
+    rt.callbacks.addScript(
+        rt.name("filePreSave"),
+        'python.Execute "import _mab_openkitbash.core.logic as okb; okb.discard_preview_before_save()"',
+        id=callback_id, persistent=False,
+    )
+    for button, handler in (
+        (window.btn_refresh, refresh_library),
+        (window.btn_settings, open_settings),
+        (window.btn_add_to_lib, add_selection_to_library),
+        (window.btn_pick_surface, pick_surface),
+        (window.btn_select_cut_faces, select_cut_faces),
+        (window.btn_preview_cut, preview_surface_cut),
+        (window.btn_stamp, stamp_surface),
+        (window.btn_commit, commit_kitbash),
+        (window.btn_cancel, cancel_kitbash),
+        (window.btn_mirror, mirror_asset),
+        (window.btn_reset_tm, reset_all_transforms),
+    ):
+        button.clicked.connect(lambda checked=False, action=handler: action(window))
 
-    
-    interactive_widgets = [
-        window.spin_rotation,
-        window.spin_scale_uniform,
-        window.spin_scale_axis_val,
-        window.spin_pos_offset
-    ]
+    for button, name, handler in (
+        (window.btn_add_conform, "Conform", mesh_ops.add_conform_modifier),
+        (window.btn_add_boolean, "Boolean", mesh_ops.add_boolean_modifier),
+        (window.btn_add_Array, "Array", mesh_ops.add_array_modifier),
+        (window.btn_add_Symmetry, "Symmetry", mesh_ops.add_symmetry_modifier),
+        (window.btn_add_chamfer, "Chamfer", mesh_ops.add_chamfer_modifier),
+        (window.btn_add_Bend, "Bend", mesh_ops.add_bend_modifier),
+        (window.btn_add_FFD, "FFD", mesh_ops.add_ffd_modifier),
+        (window.btn_add_xform, "XForm", mesh_ops.add_xform_modifier),
+    ):
+        button.clicked.connect(
+            lambda checked=False, label=name, action=handler: apply_modifier(window, label, action)
+        )
 
-    
-    def safe_disconnect(signal):
-        try: signal.disconnect()
-        except: pass
-
-    
-    for btn in [window.btn_refresh, window.btn_settings, window.btn_add_to_lib, window.btn_commit]:
-        safe_disconnect(btn.clicked)
-    
-    safe_disconnect(window.library_tree.itemClicked)
-    
-    
-    safe_disconnect(window.btn_add_conform.clicked)
-    safe_disconnect(window.btn_add_boolean.clicked)
-    safe_disconnect(window.btn_add_Array.clicked)
-    safe_disconnect(window.btn_add_Symmetry.clicked)
-    safe_disconnect(window.btn_add_chamfer.clicked)
-    safe_disconnect(window.btn_add_Bend.clicked)
-    safe_disconnect(window.btn_add_FFD.clicked)
-    safe_disconnect(window.btn_add_xform.clicked)
-    safe_disconnect(window.btn_mirror.clicked)
-    safe_disconnect(window.btn_reset_tm.clicked)
-
-    
-    for widget in interactive_widgets:
-        safe_disconnect(widget.valueChanged)
-    safe_disconnect(window.combo_rot_axis.currentIndexChanged)
-    safe_disconnect(window.combo_scale_axis.currentIndexChanged)
-
-    
-    
-    
+    for axis, (combo, spin, values) in window.transform_controls.items():
+        combo.currentIndexChanged.connect(
+            lambda index, name=axis: sync_axis(window, name, index)
+        )
+        spin.valueChanged.connect(
+            lambda value, name=axis: change_axis_value(window, name, value)
+        )
     window.spin_scale_uniform.valueChanged.connect(lambda: apply_transforms_to_max(window))
-    window.spin_rotation.valueChanged.connect(lambda: on_spinbox_changed(window, "rotation"))
-    window.spin_scale_axis_val.valueChanged.connect(lambda: on_spinbox_changed(window, "scale"))
-    window.spin_pos_offset.valueChanged.connect(lambda: on_spinbox_changed(window, "position"))
-    
-    
-    window.combo_rot_axis.currentIndexChanged.connect(lambda: sync_ui_to_axis(window, "rotation"))
-    window.combo_scale_axis.currentIndexChanged.connect(lambda: sync_ui_to_axis(window, "scale"))
-    window.combo_pos_axis.currentIndexChanged.connect(lambda: sync_ui_to_axis(window, "position"))
-    
-    
-    window.btn_add_conform.clicked.connect(lambda: apply_conform_to_selection(window))
-    window.btn_add_boolean.clicked.connect(lambda: apply_boolean_to_selection(window))
-    window.btn_add_Array.clicked.connect(lambda: apply_array_to_selection(window))
-    window.btn_add_Symmetry.clicked.connect(lambda: apply_symmetry_to_selection(window))
-    window.btn_add_chamfer.clicked.connect(lambda: apply_chamfer_to_selection(window))
-    window.btn_add_Bend.clicked.connect(lambda: apply_bend_to_selection(window))
-    window.btn_add_FFD.clicked.connect(lambda: apply_ffd_to_selection(window))
-    window.btn_add_xform.clicked.connect(lambda: apply_xform_to_selection(window))
-    window.btn_mirror.clicked.connect(lambda: mirror_asset(window))
-    window.btn_reset_tm.clicked.connect(lambda: reset_all_transforms(window))
+    window.search_bar.textChanged.connect(window.filter_models)
+    window.check_cut.toggled.connect(lambda enabled: set_cut_mode(window, enabled))
+    window.check_cut_mode.currentIndexChanged.connect(lambda: set_cut_mode(window, window.check_cut.isChecked()))
+    window.library_tree.currentItemChanged.connect(lambda item, previous: show_collection(window, item))
 
-    
-    window.btn_commit.clicked.connect(lambda: commit_kitbash(window))
-    window.btn_refresh.clicked.connect(lambda: initialize_app(window))
-    window.btn_settings.clicked.connect(lambda: open_settings(window))
-    window.btn_add_to_lib.clicked.connect(lambda: add_selection_to_library(window))
-
-    
-    
-    if not hasattr(window, '_original_display_func'):
-        window._original_display_func = window.display_models
-
-    def on_asset_selected(widget):
-        
-        if window.current_selected_widget:
-            try:
-                
-                window.current_selected_widget.set_selected(False)
-            except RuntimeError:
-                pass 
-        
-        widget.set_selected(True)
-        window.current_selected_widget = widget
-        window.selected_asset_path = widget.file_path
-
-    def wrapped_display(models):
-        window._original_display_func(models)
-        for i in range(window.grid_layout.count()):
-            item = window.grid_layout.itemAt(i)
-            if not item: continue
-            widget = item.widget()
-            if widget:
-                try: widget.clicked.disconnect()
-                except: pass
-                try: widget.btn_insert.clicked.disconnect()
-                except: pass
-                
-                path = widget.file_path.replace("\\", "/")
-                def connect_widget(w, p):
-                    w.clicked.connect(lambda: (on_asset_selected(w), execute_kitbash_process(p, window)))
-                    w.btn_insert.clicked.connect(lambda: (on_asset_selected(w), execute_kitbash_process(p, window)))
-                connect_widget(widget, path)
-
-    window.display_models = wrapped_display
-
-    
-    def on_tree_item_clicked(item, column):
-        rel_path = item.data(0, QtCore.Qt.UserRole)
-        if rel_path == "fav_folder":
-            rel_path = item.data(1, QtCore.Qt.UserRole)
-        
-        if rel_path and rel_path in library_structure:
-            models = library_structure.get(rel_path, [])
-            window.display_models(models)
-            window.log_message(f"Folder Loaded: {rel_path}", "info")
-
-    window.library_tree.itemClicked.connect(on_tree_item_clicked)
-
-   
-    _refresh_library_tree(window)
-    load_favorites_to_tree(window)
-    
-    if window.folder_root.childCount() > 0:
-        first_item = window.folder_root.child(0)
-        on_tree_item_clicked(first_item, 0)
-        window.folder_root.setExpanded(True)   
+    refresh_library(window)
 
 
-# --- Folder Management ---
-
-def create_new_category(window):
+def refresh_library(window):
     config = config_manager.load_config()
-    lib_path = config.get("library_path")
-    name, ok = QtWidgets.QInputDialog.getText(window, "New Category", "Folder Name:")
-    if ok and name:
-        new_dir = os.path.join(lib_path, name)
-        if not os.path.exists(new_dir):
-            os.makedirs(new_dir)
-            initialize_app(window)
-        else: window.log_message("Exists!", "warn")
+    window.library_root = config.get("library_path")
+    window.library_data = io_manager.get_library_structure(window.library_root)
+    window.all_models = [model for models in window.library_data.values() for model in models]
+    window.models_by_path = {io_manager.path_key(model["max"]): model for model in window.all_models}
+    favorites = {io_manager.path_key(path) for path in config["favorites"]}
+    window.favorite_models = [model for path, model in window.models_by_path.items() if path in favorites]
+    window.recent_models = _recent_models(window, config)
+    tags = normalize_tags(tag for model in window.all_models for tag in model["tags"])
+    window.set_search_tags(sorted(tags, key=str.casefold))
+    old_item = window.library_tree.currentItem()
+    old_key = old_item.data(0, QtCore.Qt.UserRole) if old_item else None
+    with QtCore.QSignalBlocker(window.library_tree):
+        window.folder_root.takeChildren()
+        items = {
+            ".": window.folder_root,
+            ("collection", "favorites"): window.fav_root,
+            ("collection", "recent"): window.recent_root,
+        }
+        for relative in window.library_data:
+            if relative == ".":
+                continue
+            parent = os.path.dirname(relative) or "."
+            item = QtWidgets.QTreeWidgetItem(items[parent], [os.path.basename(relative)])
+            item.setIcon(0, window.style().standardIcon(QtWidgets.QStyle.SP_DirIcon))
+            item.setData(0, QtCore.Qt.UserRole, relative)
+            items[relative] = item
+        current = items.get(old_key, window.folder_root) if old_item else window.folder_root
+        window.library_tree.setCurrentItem(current)
+        window.folder_root.setExpanded(True)
 
-def rename_category(window, old_name):
-    new_name, ok = QtWidgets.QInputDialog.getText(window, "Rename Folder", "New Name:", text=old_name)
-    if ok and new_name:
-        config = config_manager.load_config()
-        lib = config.get("library_path")
-        os.rename(os.path.join(lib, old_name), os.path.join(lib, new_name))
-        initialize_app(window)
-
-def delete_category(window, category_name):
-    res = QtWidgets.QMessageBox.question(window, "Delete", f"Delete '{category_name}'?")
-    if res == QtWidgets.QMessageBox.Yes:
-        path = os.path.join(config_manager.load_config().get("library_path"), category_name)
-        import shutil
-        shutil.rmtree(path)
-        initialize_app(window)
+    show_collection(window, current)
+    if not window.library_data:
+        window.log_message("Choose an existing library folder in Settings.", "warn")
 
 
-# --- Assets ---
+def show_collection(window, item):
+    if item is window.fav_root:
+        models = window.favorite_models
+    elif item is window.recent_root:
+        models = window.recent_models
+    elif item is window.folder_root:
+        models = window.all_models
+    elif item is not None:
+        models = window.library_data.get(item.data(0, QtCore.Qt.UserRole), [])
+    else:
+        models = []
+    window.display_models(models)
+
+
+def _recent_models(window, config):
+    return [window.models_by_path[key] for path in config["recent"]
+            if (key := io_manager.path_key(path)) in window.models_by_path]
+
+
+def _record_recent(window, path):
+    config = config_manager.load_config()
+    key = io_manager.path_key(path)
+    remaining = [item for item in config["recent"] if io_manager.path_key(item) != key]
+    config["recent"] = [path, *remaining[:39]]
+    try:
+        config_manager.save_config(config)
+    except OSError as exc:
+        window.log_message(f"Placement saved. Recent list could not be updated: {exc}", "warn")
+        return
+    window.recent_models = _recent_models(window, config)
+    if window.library_tree.currentItem() is window.recent_root:
+        show_collection(window, window.recent_root)
+
+
+def _library_location(relative="."):
+    return io_manager.library_path(config_manager.load_config().get("library_path"), relative)
+
+
+def _update_library_references(old_path, new_path=None, directory=False):
+    config = config_manager.load_config()
+    old_key = io_manager.path_key(old_path)
+    changed = False
+    for name in ("favorites", "recent"):
+        previous = config[name]
+        updated = []
+        for path in previous:
+            key = io_manager.path_key(path)
+            if key != old_key and not (directory and key.startswith(old_key + os.sep)):
+                updated.append(path)
+            elif new_path is not None:
+                updated.append(os.path.join(new_path, os.path.relpath(os.path.realpath(path), old_path))
+                               if directory else new_path)
+        config[name] = updated
+        changed |= updated != previous
+    if changed:
+        config_manager.save_config(config)
+
+
+def create_new_category(window, parent="."):
+    name, accepted = QtWidgets.QInputDialog.getText(window, "New Category", "Folder Name:")
+    if accepted:
+        try:
+            path = _library_location(os.path.join(parent, io_manager.valid_name(name)))
+            os.mkdir(path)
+        except (OSError, ValueError) as exc:
+            window.log_message(f"Create folder failed: {exc}", "error")
+        else:
+            refresh_library(window)
+
+
+def rename_category(window, relative):
+    parent, old_name = os.path.split(relative)
+    name, accepted = QtWidgets.QInputDialog.getText(window, "Rename Folder", "New Name:", text=old_name)
+    if accepted:
+        try:
+            source = _library_location(relative)
+            destination = _library_location(os.path.join(parent, io_manager.valid_name(name)))
+            os.rename(source, destination)
+            _update_library_references(source, destination, directory=True)
+        except (OSError, ValueError) as exc:
+            window.log_message(f"Rename folder failed: {exc}", "error")
+        finally:
+            refresh_library(window)
+
+
+def delete_category(window, relative):
+    if relative in ("", "."):
+        return
+    result = QtWidgets.QMessageBox.question(window, "Delete Folder", f"Permanently delete '{relative}' and its contents?")
+    if result == QtWidgets.QMessageBox.Yes:
+        try:
+            path = _library_location(relative)
+            if io_manager.path_key(path) == io_manager.path_key(_library_location()):
+                raise ValueError("Choose a subfolder to delete.")
+            shutil.rmtree(path)
+            _update_library_references(path, directory=True)
+        except (OSError, ValueError) as exc:
+            window.log_message(f"Delete folder failed: {exc}", "error")
+        finally:
+            refresh_library(window)
+
 
 def update_single_asset_thumbnail(file_path, window):
-    
-    base_path = os.path.splitext(file_path)[0]
-    thumb_path = base_path + ".jpg"
-    
-    
-    if io_manager.generate_thumbnail(thumb_path):
-        window.log_message(f"Thumbnail updated: {os.path.basename(thumb_path)}", "info")
-        initialize_app(window) 
+    try:
+        file_path = _library_location(file_path)
+        if not os.path.isfile(file_path):
+            raise FileNotFoundError(file_path)
+        if not io_manager.generate_thumbnail(io_manager.thumbnail_path(file_path, for_write=True)):
+            raise RuntimeError("3ds Max could not capture the active viewport.")
+    except (OSError, ValueError, RuntimeError) as exc:
+        window.log_message(f"Thumbnail update failed: {exc}", "error")
     else:
-        window.log_message("Failed to update thumbnail.", "error")
-
+        refresh_library(window)
+        window.log_message(f"Thumbnail updated: {os.path.basename(file_path)}")
 
 
 def rename_asset(file_path, window):
-    old_name = os.path.basename(file_path).replace(".max", "")
-    new_name, ok = QtWidgets.QInputDialog.getText(window, "Rename Asset", "New Name:", text=old_name)
-    
-    if ok and new_name and new_name != old_name:
-        new_path = os.path.join(os.path.dirname(file_path), new_name + ".max")
-        
+    old_name, extension = os.path.splitext(os.path.basename(file_path))
+    name, accepted = QtWidgets.QInputDialog.getText(window, "Rename Asset", "New Name:", text=old_name)
+    if not accepted or name.strip() == old_name:
+        return
+    try:
+        file_path = _library_location(file_path)
+        new_path = _library_location(os.path.join(os.path.dirname(file_path),
+                                                io_manager.valid_name(name) + extension))
+        old_image = io_manager.thumbnail_path(file_path, for_write=True)
+        new_image = io_manager.thumbnail_path(new_path, for_write=True)
+        moved = []
         try:
-            
-            os.rename(file_path, new_path)
-            
-            
-            old_thumb = file_path.replace(".max", ".jpg")
-            new_thumb = new_path.replace(".max", ".jpg")
-            if os.path.exists(old_thumb):
-                os.rename(old_thumb, new_thumb)
-            
-            window.log_message(f"Renamed to: {new_name}", "info")
-            
-            
-            initialize_app(window) 
-            
-        except Exception as e:
-            window.log_message(f"Rename failed: {e}", "error")
+            for source, destination in (
+                (file_path, new_path),
+                (old_image, new_image),
+                (profile_path(file_path), profile_path(new_path)),
+            ):
+                if source != destination and os.path.isfile(source):
+                    os.rename(source, destination)
+                    moved.append((source, destination))
+        except OSError:
+            for source, destination in reversed(moved):
+                os.rename(destination, source)
+            raise
+        _update_library_references(file_path, new_path)
+    except (OSError, ValueError) as exc:
+        window.log_message(f"Rename asset failed: {exc}", "error")
+    else:
+        placement = window.placement
+        if placement is not None and io_manager.path_key(placement.file_path) == io_manager.path_key(file_path):
+            placement.file_path = new_path
+        window.selected_asset_path = new_path
+        window.log_message(f"Renamed to: {os.path.basename(new_path)}")
+    finally:
+        refresh_library(window)
+
 
 def delete_asset(file_path, window):
-    
-    asset_name = os.path.basename(file_path)
-    msg = f"Are you sure you want to delete '{asset_name}' permanently?"
-    
-    res = QtWidgets.QMessageBox.question(window, "Confirm Delete", msg)
-    
-    if res == QtWidgets.QMessageBox.Yes:
-        try:
-            
-            if os.path.exists(file_path): 
-                os.remove(file_path)
-            
-            
-            thumb_path = file_path.replace(".max", ".jpg")
-            if os.path.exists(thumb_path): 
-                os.remove(thumb_path)
-            
-            window.log_message(f"Asset '{asset_name}' deleted.", "info")
-            
-            
-            initialize_app(window) 
-            
-        except Exception as e:
-            window.log_message(f"Delete failed: {e}", "error")
+    name = os.path.basename(file_path)
+    result = QtWidgets.QMessageBox.question(window, "Delete Asset", f"Permanently delete '{name}'?")
+    if result != QtWidgets.QMessageBox.Yes:
+        return
+    try:
+        file_path = _library_location(file_path)
+        image = io_manager.thumbnail_path(file_path, for_write=True)
+        os.remove(file_path)
+        for companion in (image, profile_path(file_path)):
+            if os.path.isfile(companion):
+                os.remove(companion)
+        _update_library_references(file_path)
+    except (OSError, ValueError) as exc:
+        window.log_message(f"Delete asset failed: {exc}", "error")
+    finally:
+        refresh_library(window)
 
-# --- favorites ---
 
-def add_to_favorites(file_path, window): 
+def is_favorite(file_path):
+    key = io_manager.path_key(file_path)
+    return any(io_manager.path_key(path) == key for path in config_manager.load_config()["favorites"])
+
+
+def toggle_favorite(file_path, window):
     config = config_manager.load_config()
-    favorites = config.get("favorites", [])
-    if file_path not in favorites:
-        favorites.append(file_path)
-        config["favorites"] = favorites
+    key = io_manager.path_key(file_path)
+    favorites = config["favorites"]
+    updated = [path for path in favorites if io_manager.path_key(path) != key]
+    if updated == favorites:
+        updated.append(file_path)
+    config["favorites"] = updated
+    try:
         config_manager.save_config(config)
-        load_favorites_to_tree(window)
+    except OSError as exc:
+        window.log_message(f"Could not update favorites: {exc}", "error")
+    else:
+        refresh_library(window)
 
-def load_favorites_to_tree(window):
-    window.fav_root.takeChildren()
-    config = config_manager.load_config()
-    lib_path = config.get("library_path", "")
-    favorites = config.get("favorites", [])
-    
-    fav_folders = set()
-    for fav_path in favorites:
-        if os.path.exists(fav_path):
-            rel_folder = os.path.relpath(os.path.dirname(fav_path), lib_path)
-            fav_folders.add(rel_folder)
 
-    nodes = {"": window.fav_root}
-    for rel_path in sorted(list(fav_folders)):
-        if rel_path == ".": continue
-        
-        parent_rel = os.path.dirname(rel_path)
-        parent_node = nodes.get(parent_rel, window.fav_root)
-        
-        name = os.path.basename(rel_path)
-        item = QtWidgets.QTreeWidgetItem(parent_node, [f"  {name}"])
-        item.setIcon(0, window.style().standardIcon(QtWidgets.QStyle.SP_DirIcon))
-        
-        
-        item.setData(0, QtCore.Qt.UserRole, "fav_folder") 
-        item.setData(1, QtCore.Qt.UserRole, rel_path)
-        nodes[rel_path] = item
+def edit_asset_placement(file_path, window):
+    try:
+        file_path = _library_location(file_path)
+        if not os.path.isfile(file_path):
+            raise FileNotFoundError(file_path)
+        active = window.placement
+        if active is not None and io_manager.path_key(active.file_path) != io_manager.path_key(file_path):
+            active = None
+        hint = tuple(getattr(active.source_pivot, axis) for axis in "xyz") if active is not None else None
+        dialog = asset_placement.EditAssetPlacementDialog(
+            os.path.basename(file_path), read_profile(file_path), hint, window
+        )
+        if dialog.exec() != QtWidgets.QDialog.Accepted:
+            return
+        profile = dialog.fields.profile()
+        save_profile(file_path, profile)
+        if active is not None:
+            active.clear_boolean_preview()
+            active.configure_contact(profile)
+            apply_transforms_to_max(window)
+        refresh_library(window)
+        window.log_message(f"Asset details saved for {os.path.basename(file_path)}.")
+    except (OSError, ValueError, RuntimeError) as exc:
+        window.log_message(f"Could not save placement settings: {exc}", "error")
 
 
 def add_selection_to_library(window):
-    if rt.selection.count == 0:
-        window.log_message("Error: Select something in Max first!", "error")
+    if not rt.selection.count:
+        window.log_message("Select an object in 3ds Max first.", "warn")
         return
-
-    config = config_manager.load_config()
-    lib_path = config.get("library_path")
-    
-    
-    categories = [f for f in os.listdir(lib_path) if os.path.isdir(os.path.join(lib_path, f))]
-    
-    
-    dialog = add_asset_dialog.AddAssetDialog(categories, window) 
-    if dialog.exec_() == QtWidgets.QDialog.Accepted:
-        cat_name, model_name = dialog.get_values()
-        
-        if not model_name.strip():
-            window.log_message("Save cancelled: Asset name is empty.", "warn")
+    try:
+        root = _library_location()
+        folders = list(io_manager.get_library_structure(root))
+        pivot = rt.selection[0].pos
+        dialog = add_asset_dialog.AddAssetDialog(folders, window, (pivot.x, pivot.y, pivot.z))
+        if dialog.exec() != QtWidgets.QDialog.Accepted:
             return
-
-       
-        save_dir = os.path.join(lib_path, cat_name)
-        max_file = os.path.join(save_dir, f"{model_name}.max")
-        thumb_file = os.path.join(save_dir, f"{model_name}.jpg")
-
+        folder, name = dialog.get_values()
+        name = io_manager.valid_name(name)
+        file_path = _library_location(os.path.join(folder, name + ".max"))
+        has_thumbnail = io_manager.save_asset(rt.selection, file_path)
+        profile = dialog.placement_fields.profile()
+    except (OSError, ValueError, RuntimeError) as exc:
+        window.log_message(f"Save asset failed: {exc}", "error")
+        return
+    if profile != AssetProfile():
         try:
-            rt.saveNodes(rt.selection, max_file)
-            from ..core import io_manager
-            io_manager.generate_thumbnail(thumb_file)
-            window.log_message(f"Asset '{model_name}' added to {cat_name}.", "info")
-            initialize_app(window)
-        except Exception as e:
-            window.log_message(f"Save Error: {e}", "error")
+            save_profile(file_path, profile)
+        except OSError as exc:
+            refresh_library(window)
+            window.log_message(f"Asset saved. Placement settings could not be written: {exc}", "warn")
+            return
+    refresh_library(window)
+    if has_thumbnail:
+        window.log_message(f"Asset '{name}' saved to the library.")
+    else:
+        window.log_message(f"Asset '{name}' saved. Thumbnail capture failed.", "warn")
 
-def _refresh_library_tree(window):
-    window.folder_root.takeChildren()
-    lib_path = config_manager.load_config().get("library_path")
-    if not os.path.exists(lib_path): return
-
-    
-    nodes = {"": window.folder_root}
-    
-    
-    all_paths = sorted([f for f in os.walk(lib_path)])
-    
-    for root, dirs, files in all_paths:
-        rel_path = os.path.relpath(root, lib_path)
-        if rel_path == ".": continue
-        
-        parent_rel = os.path.dirname(rel_path)
-        parent_node = nodes.get(parent_rel, window.folder_root)
-        
-        name = os.path.basename(rel_path)
-        item = QtWidgets.QTreeWidgetItem(parent_node, [f"  {name}"])
-        item.setIcon(0, window.style().standardIcon(QtWidgets.QStyle.SP_DirIcon))
-        
-        
-        item.setData(0, QtCore.Qt.UserRole, rel_path)
-        nodes[rel_path] = item
 
 def open_settings(window):
     config = config_manager.load_config()
-    
-    dialog = settings_dialog.SettingsDialog(window, config.get("library_path", "")) 
-    if dialog.exec_() == QtWidgets.QDialog.Accepted:
-        config["library_path"] = dialog.get_path()
-        config_manager.save_config(config)
-        initialize_app(window)
-
-# --- select Polygon
-
-def enter_polygon_mode(window):
-    
-    if rt.selection.count > 0:
-        target_obj = rt.selection[0]
-        if rt.classOf(target_obj) != rt.Editable_Poly:
-            rt.convertTo(target_obj, rt.Editable_Poly)
-        
-        rt.select(target_obj)
-        rt.execute("max modify mode") 
-        rt.subObjectLevel = 4 
-        window.log_message("Select Target Polygons.", "info")
-    else: 
-        window.log_message("Select an object first!", "warn")
-
-
-
-
-def on_spinbox_changed(window, transform_type):
-    
-    if not window.preview_node or not rt.isValidNode(window.preview_node):
+    dialog = settings_dialog.SettingsDialog(window, config.get("library_path") or "")
+    if dialog.exec() != QtWidgets.QDialog.Accepted:
         return
+    try:
+        config["library_path"] = io_manager.library_path(dialog.get_path().strip())
+        config_manager.save_config(config)
+    except (OSError, ValueError) as exc:
+        window.log_message(f"Settings could not be saved: {exc}", "error")
+    else:
+        refresh_library(window)
 
-    if transform_type == "position":
-        axis_idx = window.combo_pos_axis.currentIndex()
-        val = window.spin_pos_offset.value()
-        if axis_idx == 0: window.off_x = val
-        elif axis_idx == 1: window.off_y = val
-        else: window.off_z = val
-        
-    elif transform_type == "rotation":
-        axis_idx = window.combo_rot_axis.currentIndex()
-        val = window.spin_rotation.value()
-        if axis_idx == 0: window.rot_x = val
-        elif axis_idx == 1: window.rot_y = val
-        else: window.rot_z = val
-        
-    elif transform_type == "scale":
-        axis_idx = window.combo_scale_axis.currentIndex()
-        val = window.spin_scale_axis_val.value()
-        if axis_idx == 0: window.scl_x = val
-        elif axis_idx == 1: window.scl_y = val
-        else: window.scl_z = val
-        
-    
+
+def sync_axis(window, name, index):
+    _, spin, values = window.transform_controls[name]
+    with QtCore.QSignalBlocker(spin):
+        spin.setValue(values[index])
+
+
+def change_axis_value(window, name, value):
+    combo, _, values = window.transform_controls[name]
+    values[combo.currentIndex()] = value
     apply_transforms_to_max(window)
 
-def sync_ui_to_axis(window, transform_type):
-    
-    if transform_type == "position":
-        axis_idx = window.combo_pos_axis.currentIndex()
-        val = [window.off_x, window.off_y, window.off_z][axis_idx]
-        window.spin_pos_offset.blockSignals(True)
-        window.spin_pos_offset.setValue(val)
-        window.spin_pos_offset.blockSignals(False)
-        
-    elif transform_type == "rotation":
-        axis_idx = window.combo_rot_axis.currentIndex()
-        val = [window.rot_x, window.rot_y, window.rot_z][axis_idx]
-        window.spin_rotation.blockSignals(True)
-        window.spin_rotation.setValue(val)
-        window.spin_rotation.blockSignals(False)
-        
-    elif transform_type == "scale":
-        axis_idx = window.combo_scale_axis.currentIndex()
-        val = [window.scl_x, window.scl_y, window.scl_z][axis_idx]
-        window.spin_scale_axis_val.blockSignals(True)
-        window.spin_scale_axis_val.setValue(val)
-        window.spin_scale_axis_val.blockSignals(False)
 
-def apply_transforms_to_max(window):
-    
-    if not window.preview_node or not rt.isValidNode(window.preview_node):
+def apply_transforms_to_max(window, raise_on_error=False):
+    if window.placement is None:
         return
+    position = window.transform_controls["position"][2]
+    rotation = window.transform_controls["rotation"][2]
+    uniform = window.spin_scale_uniform.value()
+    scale = [uniform * axis * sign
+             for axis, sign in zip(window.transform_controls["scale"][2], window.mirror_signs)]
+    preview_was_ready = window.placement.cut_outline is not None
+    try:
+        window.placement.apply_transform(position, rotation, scale)
+    except RuntimeError as exc:
+        if raise_on_error:
+            raise
+        window.log_message(f"Could not transform the preview: {exc}", "error")
+    if preview_was_ready:
+        window.set_placement_active(True)
 
-   
-    if hasattr(window, 'base_pos'):
-        new_pos = rt.Point3(
-            window.base_pos.x + window.off_x,
-            window.base_pos.y + window.off_y,
-            window.base_pos.z + window.off_z
-        )
-        window.preview_node.pos = new_pos
-
-    
-    euler_angles = rt.eulerAngles(window.rot_x, window.rot_y, window.rot_z)
-    window.preview_node.rotation = rt.eulerToQuat(euler_angles)
-
-    
-    g_scale = window.spin_scale_uniform.value() 
-    final_scale = rt.Point3(
-        g_scale * window.scl_x,
-        g_scale * window.scl_y,
-        g_scale * window.scl_z
-    )
-    window.preview_node.scale = final_scale
-
-    rt.redrawViews()
-
-
-
-
-def update_rotation(window, angle):
-    
-    window.current_rotation = (window.current_rotation + angle) % 360
-    window.log_message(f"Rotation set to: {window.current_rotation}°", "info")
-    
-    if window.preview_node:
-        update_kitbash_preview(window)
 
 def reset_all_transforms(window):
-    
-    window.rot_x = 0.0
-    window.rot_y = 0.0
-    window.rot_z = 0.0
-    
-    
-    window.spin_rotation.setValue(0.0)
-    window.spin_scale_uniform.setValue(1.0)
-    window.spin_scale_axis_val.setValue(1.0)
-    window.spin_pos_offset.setValue(0.0)
-    
-    
-    window.combo_rot_axis.setCurrentIndex(2) # Z-Axis
-    window.combo_scale_axis.setCurrentIndex(0) # X-Axis
-    window.combo_pos_axis.setCurrentIndex(2) # Z-Axis
-    
-    
-    if window.preview_node and rt.isValidNode(window.preview_node):
-       
-        if hasattr(window, 'base_pos'):
-            window.preview_node.pos = rt.Point3(window.base_pos.x, window.base_pos.y, window.base_pos.z)
-        
-       
-        window.preview_node.rotation = rt.eulerToQuat(rt.eulerAngles(0, 0, 0))
-        window.preview_node.scale = rt.Point3(1, 1, 1)
-        
-    window.log_message("🔄 All Transforms & Internal Data Reset. ", "info")
-    rt.redrawViews()
+    defaults = {"position": (2, 0.0), "rotation": (2, 0.0), "scale": (0, 1.0)}
+    for name, (combo, spin, values) in window.transform_controls.items():
+        index, value = defaults[name]
+        values[:] = [value] * 3
+        with QtCore.QSignalBlocker(combo), QtCore.QSignalBlocker(spin):
+            combo.setCurrentIndex(index)
+            spin.setValue(value)
+    with QtCore.QSignalBlocker(window.spin_scale_uniform):
+        window.spin_scale_uniform.setValue(1.0)
+    window.mirror_signs[:] = [1, 1, 1]
+    apply_transforms_to_max(window)
 
-# UPDATE CATEGORY THUMBNAILS
-def update_category_thumbnails(window, category_name):
-    
-    msg = "This will open each file in the folder to take a new screenshot.\nUnsaved changes in your current scene will be lost.\n\nDo you want to continue?"
-    res = QtWidgets.QMessageBox.warning(window, "Warning: Scene Reset", msg, QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
-    
-    if res != QtWidgets.QMessageBox.Yes:
-        window.log_message("Thumbnail update cancelled.", "warn")
+
+def mirror_asset(window):
+    if window.placement is not None:
+        axis = window.combo_scale_axis.currentIndex()
+        window.mirror_signs[axis] *= -1
+        apply_transforms_to_max(window)
+
+
+def execute_kitbash_process(file_path, window):
+    try:
+        window.placement = start_placement(file_path, window.placement)
+    except (OSError, ValueError, RuntimeError) as exc:
+        window.log_message(f"Import failed: {exc}", "error")
         return
+    window.selected_asset_path = file_path
+    window.update_card_selection()
+    window.set_placement_active(True)
+    if window.placement.authored_cutters and not window.check_cut.isChecked():
+        window.check_cut_mode.setCurrentIndex(0)
+        window.check_cut.setChecked(True)
+    window.log_message(f"Preview: {os.path.basename(file_path)}")
+    apply_transforms_to_max(window)
 
-    config = config_manager.load_config()
-    lib_path = config.get("library_path")
-    cat_path = os.path.join(lib_path, category_name)
-    
-    if os.path.exists(cat_path):
-        max_files = [f for f in os.listdir(cat_path) if f.endswith(".max")]
-        success_count = 0
-        
-        for f in max_files:
-            file_path = os.path.join(cat_path, f).replace("\\", "/")
-            thumb_path = os.path.join(cat_path, f.replace(".max", ".jpg")).replace("\\", "/")
-            
-            try:
-                
-                rt.loadMaxFile(file_path, quiet=True)
-                
-                
-                rt.execute("select objects")
-                
-                
-                if io_manager.generate_thumbnail(thumb_path):
-                    success_count += 1
-            except Exception as e:
-                print(f"Failed to process {f}: {e}")
-        
-        
-        rt.resetMaxFile(noPrompt=True)
-        window.log_message(f"✅ Updated {success_count}/{len(max_files)} thumbnails for '{category_name}'.", "info")
-        initialize_app(window)
+
+def pick_surface(window):
+    placement = window.placement
+    if placement is None:
+        return
+    placement.clear_cut_outline()
+    placement.close_cut_selection()
+    placement.show_cut_insert()
+    prior_target, prior_frame = placement.surface_target, placement.surface_tm
+    boolean_mode = _boolean_cut_mode(window)
+    prior_preview = placement.boolean_modifier is not None
+    excluded = {rt.getHandleByAnim(node) for node in placement.nodes if rt.isValidNode(node)}
+    proxy = proxy_target = None
+    accepted = False
+
+    def resolve(ray):
+        nearest = None
+        nearest_distance = float("inf")
+        for node, hit in rt.intersectRayScene(ray):
+            if node == proxy:
+                node = proxy_target
+            elif node == proxy_target:
+                continue
+            if (not rt.isValidNode(node) or node.isHidden or node.isFrozen
+                    or rt.getHandleByAnim(node) in excluded):
+                continue
+            distance = rt.distance(ray.pos, hit.pos)
+            if distance < nearest_distance:
+                nearest = node, hit
+                nearest_distance = distance
+        return nearest
+
+    def update(message, result):
+        nonlocal accepted
+        nonlocal proxy, proxy_target
+        if message == "mouseabort":
+            return False
+        if result is not None:
+            target, hit = result
+            if boolean_mode and target != proxy_target:
+                placement.clear_boolean_preview(keep_cutters=True)
+                # Pick against the uncut surface while the live Boolean moves.
+                with pymxs.undo(False), pymxs.redraw(False):
+                    if proxy is not None and rt.isValidNode(proxy):
+                        rt.delete(proxy)
+                    proxy = placement.pick_proxy = rt.copy(target)
+                    proxy.isHidden = True
+                    proxy.renderable = False
+                    rt.convertToMesh(proxy)
+                proxy_target = target
+            placement.set_surface(target, hit)
+            apply_transforms_to_max(window, raise_on_error=True)
+            if boolean_mode:
+                placement.preview_boolean()
+            if message == "mousepoint":
+                accepted = True
+                return False
+        elif message == "mousepoint":
+            window.log_message("No target at that point. Click a visible mesh in the viewport.", "warn")
+        return True
+
+    window.log_message("Click the target surface. Right-click or Escape to cancel the pick.")
+    window.set_workflow_busy("Pick a surface in the viewport · Esc to cancel")
+    try:
+        if boolean_mode:
+            placement.clear_boolean_preview(keep_cutters=True)
+        track_surface(None, update, "Place insert on the surface", resolve_ray=resolve)
+    except Exception as exc:
+        if boolean_mode:
+            _log_cut(window, "Place Boolean Cutter", f"{type(exc).__name__}: {exc}", error=exc)
+        else:
+            window.log_message(f"Surface pick failed: {exc}", "error")
     else:
-        window.log_message(f"❌ Folder not found: {category_name}", "error")
+        if accepted:
+            window.log_message(f"Surface point picked on {placement.surface_target.name}.")
+            if boolean_mode:
+                commit_kitbash(window)
+        else:
+            window.log_message("Surface pick cancelled.")
+    finally:
+        if proxy is not None and rt.isValidNode(proxy):
+            with pymxs.undo(False):
+                rt.delete(proxy)
+        placement.pick_proxy = None
+        if not accepted and window.placement is placement:
+            if boolean_mode:
+                placement.clear_boolean_preview(keep_cutters=prior_preview)
+            placement.surface_target, placement.surface_tm = prior_target, prior_frame
+            apply_transforms_to_max(window)
+            if boolean_mode and prior_preview:
+                preview_surface_cut(window)
+        window.set_workflow_busy(None)
+    return accepted and window.placement is placement
 
 
-# UPDAT KITBASH PREVIEW
-def update_kitbash_preview(window):
-    
-    if not window.preview_node or not rt.isValidNode(window.preview_node):
+def stamp_surface(window):
+    placement = window.placement
+    if placement is None or window.check_cut.isChecked():
+        return
+    target = placement.pick_target()
+    if target is None:
+        window.log_message("Select a target mesh before starting Stamp.", "warn")
         return
 
-    print("\n" + "="*40)
-    print("🔄 --- UPDATE PREVIEW CALLED ---")
+    instance = window.combo_stamp.currentData()
+    collapse = window.check_collapse.isChecked()
+    count = 0
 
-    # ---------------------------------------------------------
-    # Position
-    # ---------------------------------------------------------
-    pos_axis = window.combo_pos_axis.currentIndex()
-    pos_val = window.spin_pos_offset.value()
-    
-    if pos_axis == 0: window.off_x = pos_val
-    elif pos_axis == 1: window.off_y = pos_val
-    else: window.off_z = pos_val
+    accepted = False
 
-    if hasattr(window, 'base_pos'):
-        new_pos = rt.Point3(
-            window.base_pos.x + window.off_x,
-            window.base_pos.y + window.off_y,
-            window.base_pos.z + window.off_z
-        )
-        window.preview_node.pos = new_pos
-        print(f"📍 POSITION:")
-        print(f"   -> Base Pos: [{window.base_pos.x:.2f}, {window.base_pos.y:.2f}, {window.base_pos.z:.2f}]")
-        print(f"   -> Memory Offset: X:{window.off_x:.2f} | Y:{window.off_y:.2f} | Z:{window.off_z:.2f}")
-        print(f"   -> Final Pos Applied: [{new_pos.x:.2f}, {new_pos.y:.2f}, {new_pos.z:.2f}]")
+    def update(message, hit):
+        nonlocal accepted
+        if message == "mouseabort":
+            return False
+        if hit is not None and message in ("freemove", "mousemove", "mousepoint"):
+            placement.set_surface(target, hit)
+            apply_transforms_to_max(window, raise_on_error=True)
+            if message == "mousepoint":
+                accepted = True
+                return False
+        return True
 
-    # ---------------------------------------------------------
-    # Rotation
-    # ---------------------------------------------------------
-    rot_axis = window.combo_rot_axis.currentIndex()
-    rot_val = window.spin_rotation.value()
-    
-    if rot_axis == 0: window.rot_x = rot_val
-    elif rot_axis == 1: window.rot_y = rot_val
-    else: window.rot_z = rot_val
-    
-    euler_angles = rt.eulerAngles(window.rot_x, window.rot_y, window.rot_z)
-    window.preview_node.rotation = rt.eulerToQuat(euler_angles)
-    
-    print(f"🌪 ROTATION:")
-    print(f"   -> Active UI Axis: {'X' if rot_axis==0 else 'Y' if rot_axis==1 else 'Z'} = {rot_val:.2f}°")
-    print(f"   -> Memory Euler: X:{window.rot_x:.2f}° | Y:{window.rot_y:.2f}° | Z:{window.rot_z:.2f}°")
-
-    # ---------------------------------------------------------
-    # Scale
-    # ---------------------------------------------------------
-    g_scale = window.spin_scale_uniform.value()
-    scl_axis = window.combo_scale_axis.currentIndex()
-    scl_val = window.spin_scale_axis_val.value()
-    
-    if scl_axis == 0: window.scl_x = scl_val
-    elif scl_axis == 1: window.scl_y = scl_val
-    else: window.scl_z = scl_val
-    
-    final_scale = rt.Point3(
-        g_scale * window.scl_x,
-        g_scale * window.scl_y,
-        g_scale * window.scl_z
-    )
-    window.preview_node.scale = final_scale
-    
-    print(f"📏 SCALE:")
-    print(f"   -> Global Scale Multiplier: {g_scale:.2f}")
-    print(f"   -> Memory Factors: X:{window.scl_x:.2f} | Y:{window.scl_y:.2f} | Z:{window.scl_z:.2f}")
-    print(f"   -> Final Scale Applied: [{final_scale.x:.2f}, {final_scale.y:.2f}, {final_scale.z:.2f}]")
-    print("="*40 + "\n")
-
-    rt.redrawViews()
+    window.log_message("Click the target to stamp. Right-click or Escape to finish.")
+    window.set_workflow_busy("Stamp in the viewport · Esc to finish")
+    error = None
+    try:
+        while window.placement is placement:
+            accepted = False
+            track_surface(target, update, "Stamp assets on the surface")
+            if not accepted:
+                break
+            # Leave Max's native mouse command before recording this click.
+            placement.stamp(instance=instance, collapse=collapse)
+            count += 1
+            rt.redrawViews()
+            window.log_message(f"Stamped {count}. Right-click or Escape to finish.")
+    except (RuntimeError, ValueError) as exc:
+        error = exc
+    finally:
+        if window.placement is placement:
+            cancel_kitbash(window)
+        window.set_workflow_busy(None)
+    if error is not None:
+        window.log_message(f"Stamp stopped after {count} placement(s): {error}", "error")
+    else:
+        window.log_message(f"Stamped {count} asset(s).")
+    if count:
+        _record_recent(window, placement.file_path)
 
 
+def _boolean_cut_mode(window):
+    return window.check_cut.isChecked() and window.check_cut_mode.currentData() == "boolean"
 
 
-# commit and cancle kitbash
-def commit_kitbash(window):
-    
-    if not window.preview_node or not rt.isValidNode(window.preview_node):
-        window.log_message("❌ Error: Nothing to commit! ", "error")
+def set_cut_mode(window, enabled):
+    boolean_mode = _boolean_cut_mode(window)
+    window.check_cut_mode.setVisible(enabled)
+    window.btn_select_cut_faces.setVisible(enabled and not boolean_mode)
+    window.btn_preview_cut.setVisible(enabled and not boolean_mode)
+    window.btn_pick_surface.setText("Place && Cut" if boolean_mode else "Pick Surface Point")
+    window.check_collapse.setEnabled(not enabled)
+    placement = window.placement
+    if placement is not None:
+        if not boolean_mode:
+            placement.clear_boolean_preview()
+        if boolean_mode or not enabled:
+            placement.clear_cut_outline()
+            placement.close_cut_selection()
+            placement.show_cut_insert()
+        rt.redrawViews()
+    window.set_placement_active(placement is not None)
+
+
+def _log_cut(window, stage, message, face_ids=None, error=None):
+    placement = window.placement
+    target = placement.surface_target
+    target_name = target.name if target is not None and rt.isValidNode(target) else "(none)"
+    details = f"{stage} | Target: {target_name} | Asset: {os.path.basename(placement.file_path)}"
+    if face_ids is not None:
+        details += f" | Polygons ({len(face_ids)}): {', '.join(map(str, face_ids)) or '(none)'}"
+    entry = f"{details}\n{message}"
+    window.log_message(entry, "error" if error else "info")
+    path = constants.CUT_LOG_PATH
+    try:
+        logger = logging.getLogger("_mab_openkitbash.cut")
+        if not logger.handlers:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(path, maxBytes=1_000_000, backupCount=2, encoding="utf-8", delay=True)
+            handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+            logger.addHandler(handler)
+            logger.setLevel(logging.INFO)
+            logger.propagate = False
+        logger.log(logging.ERROR if error else logging.INFO, entry, exc_info=error)
+    except OSError as exc:
+        window.log_message(f"Could not save log to {path}: {exc}", "warn")
+
+
+def select_cut_faces(window):
+    placement = window.placement
+    if placement is None:
         return
+    if placement.surface_tm is None and not pick_surface(window):
+        return
+    try:
+        placement.select_cut_faces()
+    except Exception as exc:
+        _log_cut(window, "Select Cut Faces", f"{type(exc).__name__}: {exc}", error=exc)
+    else:
+        message = "Select the target polygons you want to remove, then click Preview Cut."
+        if placement.cut_target_copy is not None:
+            message += " Commit will bake the evaluated target to Editable Poly. Undo restores the original."
+        window.log_message(message)
+    window.set_placement_active(window.placement is not None)
 
-    #Editable Poly 
-    mesh_ops.finalize_and_collapse(window.preview_node)
-    
-   
-    window.preview_node = None
-    window.log_message("✅ Committed! Ready for next asset. ", "info")
-    rt.redrawViews()
+
+def preview_surface_cut(window):
+    if window.placement is None:
+        return
+    if _boolean_cut_mode(window):
+        try:
+            count = window.placement.preview_boolean()
+        except Exception as exc:
+            _log_cut(window, "Preview Boolean Cut", f"{type(exc).__name__}: {exc}", error=exc)
+        else:
+            _log_cut(window, "Preview Boolean Cut", f"Live subtraction with {count} Cutter operand(s). Review the result, then click Commit.")
+        return
+    if window.placement.surface_tm is None:
+        select_cut_faces(window)
+        return
+    face_ids = ()
+    try:
+        window.set_workflow_busy("Building cut preview…")
+        face_ids = window.placement.selected_cut_faces()
+        window.placement.preview_cut(face_ids)
+    except Exception as exc:
+        _log_cut(window, "Preview Cut", f"{type(exc).__name__}: {exc}", face_ids, error=exc)
+    else:
+        placement = window.placement
+        summary = (f"Generated {placement.cut_connector_faces} connector faces "
+                   f"({placement.cut_connector_quads} quads). Review the preview, then click Commit.")
+        if placement.cut_lift:
+            summary += f" Insert raised {placement.cut_lift:.3f} scene units to clear the target around the opening."
+        if placement.cut_normals_corrected:
+            summary += f" Corrected orientation on {placement.cut_normals_corrected} insert faces."
+        _log_cut(window, "Preview Cut", summary, face_ids)
+    finally:
+        window.set_workflow_busy(None)
+
 
 def cancel_kitbash(window):
-    
-    if window.preview_node and rt.isValidNode(window.preview_node):
-        rt.delete(window.preview_node)
-        window.preview_node = None
-        window.log_message("Preview Cancelled.", "warn")
-        rt.redrawViews()
-
-
-# MIRRORS
-def mirror_asset(window):
-    
-    if window.preview_node and rt.isValidNode(window.preview_node):
-        axis_idx = window.combo_scale_axis.currentIndex()
-        axis_map = {0: "X", 1: "Y", 2: "Z"}
-        mesh_ops.apply_mirror(window.preview_node, axis_map[axis_idx])
-        window.log_message(f"↔ Mirrored on {axis_map[axis_idx]}", "info")
-
-
-# --- Execute kitbash Process
-def execute_kitbash_process(file_path, window):
-    """MAX, FBX  OBJ"""
-    file_path = file_path.replace("\\", "/")
-    ext = os.path.splitext(file_path)[1].lower() 
-    
-    
-    target_obj = rt.selection[0] if rt.selection.count > 0 else None
-    
-    
-    if hasattr(window, 'preview_node') and window.preview_node and rt.isValidNode(window.preview_node):
-        rt.delete(window.preview_node)
-
-    
-    objs_before = set(rt.objects)
-    import_success = False
-
-    
-    if ext == ".max":
-        import_success = rt.mergeMAXFile(file_path, noPrompt=True, select=True)
-    elif ext in [".fbx", ".obj"]:
-        
-        import_success = rt.importFile(file_path, rt.name('noPrompt'))
-    else:
-        window.log_message(f"❌ Unsupported format: {ext}", "error")
+    if window.placement is None:
         return
-
-    
-    if import_success:
-        new_objs = list(set(rt.objects) - objs_before)
-        if new_objs:
-            window.preview_node = new_objs[0] 
-            rt.convertTo(window.preview_node, rt.Editable_Poly)
-            
-            
-            if target_obj:
-                window.preview_node.pos = target_obj.pos
-                window.log_message(f"✅ {ext.upper()} placed on {target_obj.name}.", "info")
-            else:
-                window.preview_node.pos = rt.Point3(0, 0, 0)
-                window.log_message(f"✅ {ext.upper()} imported at center.", "info")
-            
-            
-            window.base_pos = rt.Point3(window.preview_node.pos.x, 
-                                       window.preview_node.pos.y, 
-                                       window.preview_node.pos.z)
-            
-            
-            apply_transforms_to_max(window)
+    try:
+        window.placement.cancel()
+    except RuntimeError as exc:
+        window.log_message(f"Could not cancel the preview: {exc}", "error")
+        return
+    window.placement = None
+    window.set_placement_active(False)
+    window.log_message("Preview cancelled.")
 
 
-# ==========================================
-# MODIFIERS & QUICK ACTIONS
-# ==========================================
+def commit_kitbash(window):
+    if window.placement is None:
+        return
+    placement = window.placement
+    cut = window.check_cut.isChecked()
+    boolean_mode = _boolean_cut_mode(window)
+    if cut and not boolean_mode and window.placement.cut_outline is None:
+        preview_surface_cut(window)
+        return
+    if boolean_mode:
+        if placement.surface_target is None:
+            pick_surface(window)
+            return
+        try:
+            count = placement.commit_boolean()
+        except Exception as exc:
+            _log_cut(window, "Commit Boolean Cut", f"{type(exc).__name__}: {exc}", error=exc)
+            return
+        _log_cut(window, "Commit Boolean Cut", f"Committed an editable Boolean with {count} linked Cutter operand(s).")
+    elif cut:
+        face_ids = placement.cut_face_ids
+        try:
+            window.set_workflow_busy("Welding and validating the mesh…")
+            placement.commit_surface_cut(face_ids)
+        except Exception as exc:
+            _log_cut(window, "Commit Cut", f"{type(exc).__name__}: {exc}", face_ids, error=exc)
+            return
+        finally:
+            window.set_workflow_busy(None)
+        _log_cut(window, "Commit Cut", "Selected polygons replaced and the insert welded.", face_ids)
+    else:
+        try:
+            placement.commit(collapse=window.check_collapse.isChecked())
+        except (RuntimeError, ValueError) as exc:
+            window.log_message(f"Commit failed: {exc}", "error")
+            return
+        window.log_message("Asset committed.")
+    window.placement = None
+    window.set_placement_active(False)
+    _record_recent(window, placement.file_path)
 
-def _get_active_target(window):
-    """تشخیص هوشمند آبجکت: اولویت با پیش‌نمایش، در غیر این‌صورت آبجکت انتخاب شده در صحنه"""
-    if window.preview_node and rt.isValidNode(window.preview_node):
-        return window.preview_node
-    if rt.selection.count > 0:
-        return rt.selection[0]
-    return None
 
-def apply_conform_to_selection(window):
-    target = _get_active_target(window)
-    if target:
-        surface = None
-        # پیدا کردن آبجکت زیرین به عنوان تارگت کانفرم
-        for obj in rt.selection:
-            if obj != target:
-                surface = obj
-                break
-        mesh_ops.add_conform_modifier(target, surface)
-        window.log_message(f"✅ Conform Modifier Added to {target.name}.", "info")
+def apply_modifier(window, name, action):
+    placement = window.placement
+    node = placement.primary_node() if placement else (rt.selection[0] if rt.selection.count else None)
+    if node is None:
+        window.log_message("Select a geometry object first.", "warn")
+        return
+    with pymxs.undo(placement is None, f"Open Kitbash: {name}"):
+        if name == "Conform":
+            surface = placement.target if placement else next(
+                (candidate for candidate in rt.selection if candidate != node), None
+            )
+            success = action(node, surface)
+        else:
+            success = action(node)
+    if success:
+        window.log_message(f"{name} added to {node.name}.")
         rt.redrawViews()
-
-def apply_boolean_to_selection(window):
-    target = _get_active_target(window)
-    if target:
-        mesh_ops.add_boolean_modifier(target)
-        window.log_message(f"✂ Boolean Modifier Added to {target.name}.", "info")
-        rt.redrawViews()
-
-def apply_array_to_selection(window):
-    target = _get_active_target(window)
-    if target:
-        mesh_ops.add_array_modifier(target)
-        window.log_message(f"💠 Array Modifier Added to {target.name}.", "info")
-        rt.redrawViews()
-
-def apply_symmetry_to_selection(window):
-    target = _get_active_target(window)
-    if target:
-        mesh_ops.add_symmetry_modifier(target)
-        window.log_message(f"🦋 Symmetry Modifier Added to {target.name}.", "info")
-        rt.redrawViews()
-
-def apply_chamfer_to_selection(window):
-    target = _get_active_target(window)
-    if target:
-        mesh_ops.add_chamfer_modifier(target)
-        window.log_message(f"✨ Chamfer Modifier Added to {target.name}.", "info")
-        rt.redrawViews()
-
-def apply_bend_to_selection(window):
-    target = _get_active_target(window)
-    if target:
-        mesh_ops.add_bend_modifier(target)
-        window.log_message(f"↪ Bend Modifier Added to {target.name}.", "info")
-        rt.redrawViews()
-
-def apply_ffd_to_selection(window):
-    target = _get_active_target(window)
-    if target:
-        mesh_ops.add_ffd_modifier(target)
-        window.log_message(f"📦 FFD Modifier Added to {target.name}.", "info")
-        rt.redrawViews()
-
-def apply_xform_to_selection(window):
-    target = _get_active_target(window)
-    if target:
-        mesh_ops.add_xform_modifier(target)
-        window.log_message(f"📐 XForm Modifier Added to {target.name}.", "info")
-        rt.redrawViews()
+    else:
+        window.log_message(f"3ds Max could not add {name} to {node.name}.", "error")

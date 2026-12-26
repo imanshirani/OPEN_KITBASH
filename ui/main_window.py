@@ -1,10 +1,12 @@
+from datetime import datetime
+
 from PySide6 import QtWidgets, QtCore, QtGui
 import os
 
 
-from ui import style
-from ui.browser_item import KitbashItem
-from core import constants, logic
+from . import style
+from .browser_item import KitbashItem
+from ..core import constants, logic
 
 
 class DraggableDoubleSpinBox(QtWidgets.QDoubleSpinBox):
@@ -59,16 +61,17 @@ class DraggableDoubleSpinBox(QtWidgets.QDoubleSpinBox):
 class OpenKitbashContent(QtWidgets.QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowFlags(QtCore.Qt.Window)
         self.setStyleSheet(style.DARK_THEME)
         
-        self.current_rotation = 0 
         self.current_models_data = []
-        self.preview_node = None
-        self.off_x = self.off_y = self.off_z = 0.0
-        self.rot_x = self.rot_y = self.rot_z = 0.0
-        self.scl_x = self.scl_y = self.scl_z = 1.0
-        self.base_pos = None
+        self.selected_asset_path = None
+        self.placement = None
+        self.workflow_busy = None
+        self.mirror_signs = [1, 1, 1]
+        self.cards = []
+        self.all_models = []
+        self.filtered_models = []
+        self.columns = 0
 
         self.main_layout = QtWidgets.QVBoxLayout(self)
         self.main_layout.setContentsMargins(8, 8, 8, 8)
@@ -101,7 +104,19 @@ class OpenKitbashContent(QtWidgets.QWidget):
         
         self.search_bar = QtWidgets.QLineEdit()
         self.search_bar.setPlaceholderText("Search Kitbash Assets...")
+        self.search_bar.setClearButtonEnabled(True)
         self.main_layout.addWidget(self.search_bar)
+
+        filters = QtWidgets.QHBoxLayout()
+        self.format_filter = QtWidgets.QComboBox()
+        self.format_filter.addItem("All Formats", None)
+        for extension in (".max", ".fbx", ".obj"):
+            self.format_filter.addItem(extension[1:].upper(), extension)
+        self.tag_filter = QtWidgets.QComboBox()
+        self.tag_filter.addItem("All Tags", None)
+        filters.addWidget(self.format_filter)
+        filters.addWidget(self.tag_filter)
+        self.main_layout.addLayout(filters)
         
         
         self.splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
@@ -128,7 +143,7 @@ class OpenKitbashContent(QtWidgets.QWidget):
         self.right_layout.setSpacing(10)
 
         
-        self.group_modifiers = QtWidgets.QGroupBox("Quick Modifiers (2026)")
+        self.group_modifiers = QtWidgets.QGroupBox("Quick Modifiers")
         self.group_modifiers.setStyleSheet(style.GROUP_BOX_HEADER)
         mod_grid = QtWidgets.QGridLayout(self.group_modifiers)
         mod_grid.setSpacing(6)
@@ -252,21 +267,73 @@ class OpenKitbashContent(QtWidgets.QWidget):
         quick_tools.addWidget(self.btn_reset_tm)
         settings_v.addLayout(quick_tools)
 
+        self.transform_controls = {
+            "rotation": (self.combo_rot_axis, self.spin_rotation, [0.0] * 3),
+            "position": (self.combo_pos_axis, self.spin_pos_offset, [0.0] * 3),
+            "scale": (self.combo_scale_axis, self.spin_scale_axis_val, [1.0] * 3),
+        }
         self.right_layout.addWidget(self.group_settings)
 
         
         self.group_final = QtWidgets.QGroupBox("Finalize")
         self.group_final.setStyleSheet(style.GROUP_BOX_HEADER)
         final_v = QtWidgets.QVBoxLayout(self.group_final)
+        self.workflow_stage = QtWidgets.QLabel()
+        self.workflow_stage.setWordWrap(True)
+        self.workflow_stage.setStyleSheet("color: #f0cb81; padding: 2px;")
+        final_v.addWidget(self.workflow_stage)
 
-        self.btn_commit = QtWidgets.QPushButton("✅ APPLY && COMMIT")
+        self.btn_commit = QtWidgets.QPushButton("Commit")
         self.btn_commit.setStyleSheet("background-color: #28a745; color: white; font-weight: bold; height: 35px;")
         
         self.btn_add_to_lib = QtWidgets.QPushButton("➕ Add Selection to Library")
         self.btn_add_to_lib.setStyleSheet(style.BTN_ACTION)
         self.btn_add_to_lib.setFixedHeight(30)
 
-        final_v.addWidget(self.btn_commit)
+        self.btn_cancel = QtWidgets.QPushButton("Cancel Preview")
+        self.btn_cancel.setStyleSheet(style.BTN_ACTION)
+        self.check_collapse = QtWidgets.QCheckBox("Collapse to Editable Poly on Commit")
+        actions = QtWidgets.QHBoxLayout()
+        actions.addWidget(self.btn_commit)
+        actions.addWidget(self.btn_cancel)
+        self.btn_pick_surface = QtWidgets.QPushButton("Pick Surface Point")
+        self.btn_pick_surface.setStyleSheet(style.BTN_ACTION)
+        self.btn_pick_surface.setToolTip(
+            "Click the target mesh in the viewport to choose the insert's position."
+        )
+        final_v.addWidget(self.btn_pick_surface)
+
+        self.check_cut = QtWidgets.QCheckBox("Cut on Surface")
+        self.check_cut_mode = QtWidgets.QComboBox()
+        self.check_cut_mode.addItem("Boolean Cutter", "boolean")
+        self.check_cut_mode.addItem("Manual Cut and Weld", "manual")
+        self.check_cut_mode.setVisible(False)
+        self.btn_select_cut_faces = QtWidgets.QPushButton("Select Cut Faces")
+        self.btn_select_cut_faces.setStyleSheet(style.BTN_ACTION)
+        self.btn_select_cut_faces.setVisible(False)
+        self.btn_preview_cut = QtWidgets.QPushButton("Preview Cut")
+        self.btn_preview_cut.setStyleSheet(style.BTN_ACTION)
+        self.btn_preview_cut.setVisible(False)
+        cut_row = QtWidgets.QHBoxLayout()
+        cut_row.addWidget(self.check_cut)
+        cut_row.addWidget(self.check_cut_mode, 1)
+        final_v.addLayout(cut_row)
+        cut_actions = QtWidgets.QHBoxLayout()
+        cut_actions.addWidget(self.btn_select_cut_faces)
+        cut_actions.addWidget(self.btn_preview_cut)
+        final_v.addLayout(cut_actions)
+
+        self.combo_stamp = QtWidgets.QComboBox()
+        self.combo_stamp.addItem("Copy", False)
+        self.combo_stamp.addItem("Instance", True)
+        self.btn_stamp = QtWidgets.QPushButton("Stamp on Surface")
+        self.btn_stamp.setStyleSheet(style.BTN_ACTION)
+        stamp_row = QtWidgets.QHBoxLayout()
+        stamp_row.addWidget(self.combo_stamp)
+        stamp_row.addWidget(self.btn_stamp, 1)
+        final_v.addLayout(stamp_row)
+        final_v.addLayout(actions)
+        final_v.addWidget(self.check_collapse)
         final_v.addWidget(self.btn_add_to_lib)
         self.right_layout.addWidget(self.group_final)
 
@@ -280,154 +347,230 @@ class OpenKitbashContent(QtWidgets.QWidget):
         self.library_tree.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.library_tree.customContextMenuRequested.connect(self.open_tree_menu)
         self.fav_root = QtWidgets.QTreeWidgetItem(self.library_tree, ["⭐ Favorites"])
+        self.fav_root.setData(0, QtCore.Qt.UserRole, ("collection", "favorites"))
+        self.recent_root = QtWidgets.QTreeWidgetItem(self.library_tree, ["Recent"])
+        self.recent_root.setData(0, QtCore.Qt.UserRole, ("collection", "recent"))
         self.folder_root = QtWidgets.QTreeWidgetItem(self.library_tree, ["📂 All Folders"])
+        self.folder_root.setData(0, QtCore.Qt.UserRole, ".")
         self.btn_refresh = QtWidgets.QPushButton("🔄 Refresh Library")
         self.btn_refresh.setStyleSheet(style.BTN_ACTION)
         
         tree_v.addWidget(self.btn_refresh)
         tree_v.addWidget(self.library_tree)
         self.right_layout.addWidget(self.group_tree)
+        self.set_placement_active(False)
 
 
         
-        self.splitter.addWidget(self.right_panel)
+        controls_scroll = QtWidgets.QScrollArea()
+        controls_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        controls_scroll.setWidgetResizable(True)
+        controls_scroll.setMinimumWidth(278)
+        controls_scroll.setWidget(self.right_panel)
+        self.splitter.addWidget(controls_scroll)
         self.splitter.setSizes([700, 300])
         self.main_layout.addWidget(self.splitter)
 
         
-        self.log_area = QtWidgets.QLabel("Ready.")
-        self.log_area.setFixedHeight(30) 
-        self.log_area.setStyleSheet(f"color: {constants.LOGGER_INFO_COLOR}; font-size: 10px; padding: 2px;")
-        self.main_layout.addWidget(self.log_area)
+        log_group = QtWidgets.QGroupBox("Log")
+        log_layout = QtWidgets.QVBoxLayout(log_group)
+        self.log_area = QtWidgets.QPlainTextEdit("Ready.")
+        self.log_area.setReadOnly(True)
+        self.log_area.setMaximumBlockCount(350)
+        self.log_area.setFixedHeight(85)
+        log_layout.addWidget(self.log_area)
+        copy_log = QtWidgets.QPushButton("Copy Log")
+        copy_log.clicked.connect(
+            lambda: QtWidgets.QApplication.clipboard().setText(self.log_area.toPlainText())
+        )
+        log_layout.addWidget(copy_log, alignment=QtCore.Qt.AlignRight)
+        self.main_layout.addWidget(log_group)
         self.main_layout.setStretchFactor(self.splitter, 1)
+
+        self.reflow_timer = QtCore.QTimer(self)
+        self.reflow_timer.setSingleShot(True)
+        self.reflow_timer.timeout.connect(self.reflow_cards)
+        self.library_viewport = self.scroll.viewport()
+        self.library_viewport.installEventFilter(self)
+        self.load_timer = QtCore.QTimer(self)
+        self.load_timer.setSingleShot(True)
+        self.load_timer.timeout.connect(self.load_more_cards)
+        scrollbar = self.scroll.verticalScrollBar()
+        scrollbar.valueChanged.connect(self.request_more_cards)
+        scrollbar.rangeChanged.connect(self.request_more_cards)
+        self.format_filter.currentIndexChanged.connect(lambda: self.filter_models(self.search_bar.text()))
+        self.tag_filter.currentIndexChanged.connect(lambda: self.filter_models(self.search_bar.text()))
 
     
 
     def log_message(self, message, msg_type="info"):
-        color = constants.LOGGER_INFO_COLOR
-        if msg_type == "error": color = constants.LOGGER_ERROR_COLOR
-        elif msg_type == "warn": color = constants.LOGGER_WARN_COLOR
-        self.log_area.setStyleSheet(f"color: {color}; font-size: 10px; padding: 2px;")
-        self.log_area.setText(message)
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.log_area.appendPlainText(f"{stamp} [{msg_type.upper()}] {message}")
 
-    def refresh_categories(self, library_data):
-        self.category_list.clear()
-        for cat_name in library_data.keys():
-            item = QtWidgets.QTreeWidgetItem(self.category_list, [cat_name])
-            self.category_list.addTopLevelItem(item)
+    def set_workflow_busy(self, message):
+        self.workflow_busy = message
+        self.set_placement_active(self.placement is not None)
+        self.group_final.repaint()
+        self.workflow_stage.repaint()
 
-    def display_models(self, models_list):
-        self.current_models_data = models_list
-        self.render_grid(models_list)
-
-    def render_grid(self, models_list=None):
-        if models_list is not None:
-            self.current_models_data = models_list
-
-        
-        while self.grid_layout.count():
-            child = self.grid_layout.takeAt(0)
-            if child.widget(): 
-                child.widget().deleteLater()
-        
-        if not self.current_models_data:
-            return
-
-           
-        available_width = self.scroll.viewport().width()
-        item_width = 145 
-        
-        
-        columns = max(1, available_width // item_width)
-
-         
-        for i, model in enumerate(self.current_models_data):
-            name = os.path.basename(model["max"])
-            item = KitbashItem(name, model["thumb"], model["max"])
-            
-            row = i // columns
-            col = i % columns
-            self.grid_layout.addWidget(item, row, col)
-
-    def resizeEvent(self, event):
-        
-        super().resizeEvent(event)
-             
-        if hasattr(self, 'current_models_data') and self.current_models_data:
-            QtCore.QTimer.singleShot(50, lambda: self.render_grid())
-
-    
-
-    def open_tree_menu(self, position):
-        
-        item = self.library_tree.itemAt(position)
-        
-        menu = QtWidgets.QMenu(self)
-        menu.setStyleSheet(style.DARK_THEME)
-
-        
-        if item == self.folder_root:
-            action_new = menu.addAction("➕ Create New Category")
-            action = menu.exec_(self.library_tree.mapToGlobal(position))
-            if action == action_new: 
-                from core import logic
-                logic.create_new_category(self)
-
-        
-        elif item and item.parent() == self.folder_root:
-            
-            cat_name = item.text(0).strip()
-            
-            from core import logic
-            action_rename = menu.addAction("✏ Rename Folder")
-            action_delete = menu.addAction("❌ Delete Folder")
-            menu.addSeparator()
-            action_explore = menu.addAction("📂 Open in Explorer")
-            
-            action = menu.exec_(self.library_tree.mapToGlobal(position))
-            
-            if action == action_rename:
-                logic.rename_category(self, cat_name)
-            elif action == action_delete:
-                logic.delete_category(self, cat_name)
-            elif action == action_explore:
-                self.open_in_explorer(cat_name)
-
-    def open_in_explorer(self, category_name):
-        
-        from core import config_manager
-        config = config_manager.load_config()
-        
-        
-        clean_name = category_name.strip()
-        path = os.path.join(config.get("library_path", ""), clean_name)
-        
-        
-        path = os.path.normpath(path)
-        
-        if os.path.exists(path):
-            os.startfile(path)
+    def set_placement_active(self, active):
+        placement = self.placement
+        cut = self.check_cut.isChecked()
+        manual = cut and self.check_cut_mode.currentData() == "manual"
+        anchored = active and placement.surface_tm is not None
+        selecting = manual and active and placement.cut_selection_open
+        preview = manual and active and placement.cut_outline is not None
+        available = active and self.workflow_busy is None
+        keys = {
+            self.btn_pick_surface: available,
+            self.btn_select_cut_faces: available and manual,
+            self.btn_preview_cut: available and selecting,
+            self.btn_commit: available and (not cut or preview),
+            self.btn_stamp: available and not cut,
+            self.btn_cancel: available,
+        }
+        if self.workflow_busy:
+            message, primary = self.workflow_busy, None
+        elif not active:
+            message, primary = "Insert an asset to start.", None
+        elif preview:
+            message, primary = "Review the cut, then Commit.", self.btn_commit
+        elif selecting:
+            message, primary = "Select polygons, then Preview Cut.", self.btn_preview_cut
+        elif manual and anchored:
+            message, primary = "Choose the polygons to weld.", self.btn_select_cut_faces
+        elif manual:
+            message, primary = "Pick the insert position on the surface.", self.btn_pick_surface
+        elif cut:
+            message, primary = "Place & Cut on the target surface.", self.btn_pick_surface
         else:
-            self.log_message(f"Path not found: {path}", "error")
+            message, primary = "Position the insert or Commit it as placed.", (
+                self.btn_commit if anchored else self.btn_pick_surface
+            )
+        self.workflow_stage.setText(message)
+        for button, enabled in keys.items():
+            button.setEnabled(enabled)
+            button.setStyleSheet(
+                style.WORKFLOW_COMMIT if button is primary and button is self.btn_commit
+                else style.WORKFLOW_NEXT if button is primary
+                else style.WORKFLOW_BUTTON
+            )
+        self.check_cut.setEnabled(available)
+        self.check_cut_mode.setEnabled(available)
+        self.combo_stamp.setEnabled(available and not cut)
+        for group in (self.group_modifiers, self.group_settings, self.group_tree, self.left_panel, self.group_info):
+            group.setEnabled(self.workflow_busy is None)
+        self.btn_add_to_lib.setEnabled(self.workflow_busy is None)
+
+    def display_models(self, models):
+        self.current_models_data = models
+        self.filter_models(self.search_bar.text())
+
+    def set_search_tags(self, tags):
+        selected = self.tag_filter.currentData()
+        with QtCore.QSignalBlocker(self.tag_filter):
+            self.tag_filter.clear()
+            self.tag_filter.addItem("All Tags", None)
+            for tag in tags:
+                self.tag_filter.addItem(tag, tag.casefold())
+            self.tag_filter.setCurrentIndex(max(0, self.tag_filter.findData(selected)))
 
     def filter_models(self, text):
-        search_text = text.lower()
-        filtered_list = [m for m in self.current_models_data if search_text in os.path.basename(m["max"]).lower()]
-        self.render_grid(filtered_list)
+        search = text.casefold().split()
+        tag = self.tag_filter.currentData()
+        extension = self.format_filter.currentData()
+        collection = self.library_tree.currentItem()
+        models = (self.all_models if search and collection not in (self.fav_root, self.recent_root)
+                  else self.current_models_data)
 
-    
+        self.load_timer.stop()
+        for card in self.cards:
+            self.grid_layout.removeWidget(card)
+            card.hide()
+            card.deleteLater()
+        self.cards.clear()
 
-    
-        
+        self.filtered_models = [
+            model for model in models
+            if (extension is None or model["ext"] == extension)
+            and (tag is None or any(item.casefold() == tag for item in model["tags"]))
+            and all(term in " ".join((os.path.basename(model["max"]), model["folder"], *model["tags"])).casefold()
+                    for term in search)
+        ]
+        self.scroll.verticalScrollBar().setValue(0)
+        self.load_more_cards()
 
-    def open_in_explorer(self, category_name):
-        """      """
-        from core import config_manager
-        config = config_manager.load_config()
-        path = os.path.join(config.get("library_path", ""), category_name)
-        if os.path.exists(path):
+    def request_more_cards(self, *args):
+        scrollbar = self.scroll.verticalScrollBar()
+        if len(self.cards) < len(self.filtered_models) and scrollbar.maximum() - scrollbar.value() < 200:
+            self.load_timer.start(0)
+
+    def load_more_cards(self):
+        self.reflow_cards()
+        start = len(self.cards)
+        for index, model in enumerate(self.filtered_models[start:start + 28], start):
+            path = model["max"]
+            card = KitbashItem(os.path.basename(path), model["thumb"], path, self.scroll_content)
+            card.clicked.connect(lambda file_path: logic.execute_kitbash_process(file_path, self))
+            self.cards.append(card)
+            row, column = divmod(index, self.columns)
+            self.grid_layout.addWidget(card, row, column)
+            card.show()
+        self.update_card_selection()
+
+    def update_card_selection(self):
+        selected = self.selected_asset_path
+        selected_key = os.path.normcase(os.path.normpath(selected)) if selected else None
+        for card in self.cards:
+            card.set_selected(os.path.normcase(os.path.normpath(card.file_path)) == selected_key)
+
+    def reflow_cards(self):
+        margins = self.grid_layout.contentsMargins()
+        spacing = self.grid_layout.horizontalSpacing()
+        width = self.scroll.viewport().width() - margins.left() - margins.right()
+        columns = max(1, (width + spacing) // (KitbashItem.WIDTH + spacing))
+        if columns == self.columns:
+            return
+        self.columns = columns
+        for index, card in enumerate(self.cards):
+            row, column = divmod(index, columns)
+            self.grid_layout.addWidget(card, row, column)
+            card.show()
+
+    def eventFilter(self, watched, event):
+        if watched is self.library_viewport and event.type() == QtCore.QEvent.Resize:
+            self.reflow_timer.start(0)
+        return super().eventFilter(watched, event)
+
+    def open_tree_menu(self, position):
+        item = self.library_tree.itemAt(position)
+        if item is None or item in (self.fav_root, self.recent_root):
+            return
+        relative = item.data(0, QtCore.Qt.UserRole)
+        menu = QtWidgets.QMenu(self)
+        menu.setStyleSheet(style.DARK_THEME)
+        create = menu.addAction("Create New Category")
+        explore = menu.addAction("Open in Explorer")
+        rename = delete = None
+        if item is not self.folder_root:
+            rename = menu.addAction("Rename Folder")
+            delete = menu.addAction("Delete Folder")
+
+        action = menu.exec(self.library_tree.mapToGlobal(position))
+        if action is None:
+            return
+        if action == create:
+            logic.create_new_category(self, relative)
+        elif action == explore:
+            self.open_in_explorer(relative)
+        elif action == rename:
+            logic.rename_category(self, relative)
+        elif action == delete:
+            logic.delete_category(self, relative)
+
+    def open_in_explorer(self, relative):
+        try:
+            path = logic.io_manager.library_path(self.library_root, relative)
             os.startfile(path)
-        else:
-            self.log_message(f"❌ Path not found: {path}", "error")
-
-    
+        except (OSError, ValueError) as exc:
+            self.log_message(f"Could not open folder: {exc}", "error")

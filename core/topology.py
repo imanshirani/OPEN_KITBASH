@@ -75,7 +75,7 @@ def line_parameter(a, b, point, epsilon, planar=False):
     return None
 
 
-def triangulate(points, epsilon):
+def triangulate(points, epsilon, *, bridged=False):
     """Ear clipping in projected space, preserving input vertex indices."""
     remaining = list(range(len(points)))
     if area(points) < 0:
@@ -89,7 +89,8 @@ def triangulate(points, epsilon):
             if cross(a, b, c) <= epsilon ** 2:
                 continue
             if any(min(cross(a, b, points[j]), cross(b, c, points[j]), cross(c, a, points[j]))
-                   > -epsilon ** 2 for j in remaining if j not in ids):
+                   > -epsilon ** 2 for j in remaining
+                   if j not in ids and (not bridged or points[j] not in (a, b, c))):
                 continue
             triangles.append(ids)
             del remaining[i]
@@ -194,6 +195,64 @@ def _point_inside(point, outline):
         if (a[1] > y) != (b[1] > y) and x < a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]):
             odd = not odd
     return odd
+
+
+def _segments_intersect(a, b, c, d, epsilon):
+    if any(line_parameter(x, y, p, epsilon, planar=True) is not None
+           for x, y, p in ((a, b, c), (a, b, d), (c, d, a), (c, d, b))):
+        return True
+    return cross(a, b, c) * cross(a, b, d) < 0 and cross(c, d, a) * cross(c, d, b) < 0
+
+
+def _bridge_multiple_borders(outer, borders, material, epsilon):
+    """Fill a selected region with several mounting holes without splitting its perimeter."""
+    outer_points = [corner.point for corner in outer]
+    holes = [[corner.point for corner in border] for border in borders]
+    boundaries = list(edges(outer))
+    for border in borders:
+        if any(_segments_intersect(a.point, b.point, c.point, d.point, epsilon)
+               for a, b in edges(border) for c, d in boundaries):
+            raise ValueError("The mounting borders cross each other or the selected perimeter.")
+        boundaries.extend(edges(border))
+    if any(_point_inside(hole[0], other) for i, hole in enumerate(holes)
+           for j, other in enumerate(holes) if i != j):
+        raise ValueError("Overlapping mounting borders cannot share the selected region.")
+
+    polygon = outer
+    for hole in sorted(borders, key=lambda loop: max(c.point[0] for c in loop), reverse=True):
+        hole = tuple(reversed(hole))
+        pairs = sorted(((i, j) for i in range(len(polygon)) for j in range(len(hole))),
+                       key=lambda pair: dist(polygon[pair[0]].point[:2], hole[pair[1]].point[:2]))
+        for i, j in pairs:
+            a, b = polygon[i], hole[j]
+            midpoint = interpolate(a.point, b.point, 0.5)
+            if not _point_inside(midpoint, outer_points) or any(_point_inside(midpoint, points) for points in holes):
+                continue
+            if any(_segments_intersect(a.point, b.point, c.point, d.point, epsilon)
+                   for c, d in boundaries if a.key not in (c.key, d.key) and b.key not in (c.key, d.key)):
+                continue
+            polygon = polygon[:i + 1] + hole[j:] + hole[:j + 1] + polygon[i:]
+            boundaries.append((a, b))
+            break
+        else:
+            raise ValueError("The mounting borders could not be connected inside the selected region.")
+
+    points = [corner.point for corner in polygon]
+    triangles = triangulate(points, epsilon, bridged=True)
+    connector = [Face(tuple(polygon[i] for i in triangle), material, 0) for triangle in triangles]
+    filled = sum(area([corner.point for corner in face.corners]) for face in connector)
+    expected = area(outer_points) - sum(area(hole) for hole in holes)
+    if abs(filled - expected) > max(epsilon ** 2, abs(expected) * 1e-6):
+        raise ValueError("The selected region could not be filled around the mounting borders.")
+    winding = Counter((a.key, b.key) for face in connector for a, b in edges(face.corners))
+    border_edges = {(a.key, b.key) for a, b in edges(outer)}
+    border_edges.update((b.key, a.key) for hole in borders for a, b in edges(hole))
+    if any(winding[edge] != 1 for edge in border_edges) or any(
+        count != 1 or winding[b, a] != int((a, b) not in border_edges)
+        for (a, b), count in winding.items()
+    ):
+        raise ValueError("The connector could not weld every edge in the selected region.")
+    return connector
 
 
 def _bridge_face_cost(corners, epsilon):
@@ -395,22 +454,25 @@ def join_selected(host, insert, indices):
                 )) for face in items]
 
             faces, details = raise_faces(faces), raise_faces(details)
-            index = 0
-        elif len(candidates) != 1:
-            raise ValueError(
-                "Select one polygon region around each mounting border. "
-                "Each mounting border needs its own selection when using multiple regions."
-            )
+            matched_indices = (0,)
+        elif not candidates:
+            raise ValueError("The mounting borders do not fit inside the selected faces. Reposition or scale the insert, or extend the selection.")
+        elif len(candidates) > 1:
+            matched_indices = tuple(index for index, _, _ in candidates)
+            faces = [face for _, patch_faces, _ in candidates for face in patch_faces]
+            borders = [inner for _, _, inner in candidates]
+            bridge = _bridge_multiple_borders(outer, borders, group[0].material, epsilon)
         else:
             index, faces, inner = candidates[0]
+            matched_indices = (index,)
             bridge = _bridge_transition(outer, inner, group[0].material, epsilon)
         connector.extend(bridge)
         result.extend(bridge)
         result.extend(faces)
         seams.append(outer)
-        matched.add(index)
+        matched.update(matched_indices)
     if len(matched) != len(patches):
-        raise ValueError("Some asset mounting borders are outside the selected polygons.")
+        raise ValueError("Some mounting borders extend beyond the selected faces. Reposition or scale the insert, or extend the selection.")
 
     retained_edges = Counter((a.key, b.key) for face in remaining for a, b in edges(face.corners))
     added_edges = Counter((a.key, b.key) for face in result[len(remaining):] for a, b in edges(face.corners))

@@ -284,7 +284,6 @@ class OpenKitbashContent(QtWidgets.QWidget):
         final_v.addWidget(self.workflow_stage)
 
         self.btn_commit = QtWidgets.QPushButton("Commit")
-        self.btn_commit.setStyleSheet("background-color: #28a745; color: white; font-weight: bold; height: 35px;")
         
         self.btn_add_to_lib = QtWidgets.QPushButton("➕ Add Selection to Library")
         self.btn_add_to_lib.setStyleSheet(style.BTN_ACTION)
@@ -444,9 +443,7 @@ class OpenKitbashContent(QtWidgets.QWidget):
         elif cut:
             message, primary = "Place & Cut on the target surface.", self.btn_pick_surface
         else:
-            message, primary = "Position the insert or Commit it as placed.", (
-                self.btn_commit if anchored else self.btn_pick_surface
-            )
+            message, primary = "Position the insert or Commit it as placed.", self.btn_commit
         self.workflow_stage.setText(message)
         for button, enabled in keys.items():
             button.setEnabled(enabled)
